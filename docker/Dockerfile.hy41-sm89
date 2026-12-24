@@ -87,18 +87,7 @@ RUN set -eux; \
             python3 -m pip install --no-cache-dir --no-deps --upgrade --only-binary lmcache "${LMCACHE_SPEC}"; \
         fi; \
     fi; \
-    python3 -c "\
-import importlib.metadata as m, torch, torch.distributed.distributed_c10d as c10d, vllm; \
-import vllm.models.hy_v4_flash.nvidia.sm89 as sm89; \
-import vllm.models.hy_v4_flash.nvidia.sm89_mqa_logits as mqa; \
-import vllm.distributed.parallel_state as ps; \
-assert hasattr(ps, '_resolve_init_device_id'); \
-print('vllm:', vllm.__version__, 'path:', vllm.__file__); \
-print('torch:', torch.__version__, 'cuda:', torch.version.cuda, 'has__nccl2_device:', hasattr(c10d, '_nccl2_device')); \
-for pkg in ('lmcache', 'humming', 'humming-kernels'): \
-    try: print(pkg + ':', m.version(pkg)) \
-    except m.PackageNotFoundError: print(pkg + ': not installed') \
-"
+    python3 -c "import importlib.metadata as m, torch, torch.distributed.distributed_c10d as c10d, vllm, vllm.models.hy_v4_flash.nvidia.sm89, vllm.models.hy_v4_flash.nvidia.sm89_mqa_logits, vllm.distributed.parallel_state as ps; assert hasattr(ps, '_resolve_init_device_id'); print('vllm:', vllm.__version__, 'path:', vllm.__file__); print('torch:', torch.__version__, 'cuda:', torch.version.cuda, 'has__nccl2_device:', hasattr(c10d, '_nccl2_device')); print('pkgs:', {k: (m.version(k) if k in {d.metadata['Name'].lower() for d in m.distributions() if d.metadata['Name']} else 'missing') for k in ('lmcache', 'humming', 'humming-kernels')})"
 
 # Keep lazy NCCL path unless explicitly overridden; parallel_state.py also
 # auto-binds device_id if the base PyTorch uses _nccl2_device().
