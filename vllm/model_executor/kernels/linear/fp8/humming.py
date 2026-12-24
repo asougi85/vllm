@@ -1,13 +1,22 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
+
 import torch
 
+from vllm.model_executor.layers.quantization.utils.fp8_utils import (
+    per_token_group_quant_fp8,
+    w8a8_triton_block_scaled_mm,
+)
 from vllm.model_executor.layers.quantization.utils.humming import (
     convert_linear_layer_to_humming_standard,
     prepare_humming_linear,
 )
-from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    QuantKey,
+    kFp8Static128BlockSym,
+)
 from vllm.platforms import current_platform
 from vllm.utils.import_utils import has_humming
 
@@ -45,11 +54,22 @@ class HummingFp8LinearKernel(Fp8LinearKernel):
 
     @classmethod
     def can_implement(cls, config: Fp8LinearLayerConfig) -> tuple[bool, str | None]:
+        gs = config.weight_quant_key.scale.group_shape
+        if gs.row > 0 and gs.col > 0:
+            n, k = config.weight_shape
+            if n % gs.row != 0 or k % gs.col != 0:
+                return (
+                    False,
+                    f"Humming block FP8 requires shape {(n, k)} divisible by "
+                    f"block {(gs.row, gs.col)}",
+                )
         return True, None
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         from vllm.utils.humming import dtypes
 
+        self._prefill_weight: torch.Tensor | None = None
+        self._prefill_scale: torch.Tensor | None = None
         name_map = {"weight": "weight", "weight_scale": "weight_scale"}
         scale_torch_dtype = self.config.weight_quant_key.scale.dtype
         scale_dtype = dtypes.DataType.from_torch_dtype(scale_torch_dtype)
@@ -77,6 +97,15 @@ class HummingFp8LinearKernel(Fp8LinearKernel):
 
             if hasattr(layer, "weight_scale_inv"):
                 name_map["weight_scale"] = "weight_scale_inv"
+            if (
+                self.config.weight_quant_key == kFp8Static128BlockSym
+                and os.environ.get("VLLM_SM89_FP8_PREFILL_TRITON", "0") == "1"
+                and current_platform.is_device_capability(89)
+            ):
+                self._prefill_weight = layer.weight.data.contiguous()
+                self._prefill_scale = getattr(
+                    layer, name_map["weight_scale"]
+                ).data.contiguous()
 
         convert_linear_layer_to_humming_standard(layer=layer, name_map=name_map)
         self.humming = prepare_humming_linear(layer, quant_config)
@@ -87,6 +116,25 @@ class HummingFp8LinearKernel(Fp8LinearKernel):
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        if (
+            self._prefill_weight is not None
+            and self._prefill_scale is not None
+            and x.numel() // x.shape[-1] >= 512
+        ):
+            orig_shape = x.shape[:-1]
+            x_2d = x.reshape(-1, x.shape[-1])
+            qx, xs = per_token_group_quant_fp8(x_2d, 128)
+            out = w8a8_triton_block_scaled_mm(
+                qx,
+                self._prefill_weight,
+                xs,
+                self._prefill_scale,
+                [128, 128],
+                x.dtype,
+            )
+            if bias is not None:
+                out = out + bias
+            return out.reshape(*orig_shape, out.shape[-1])
         return self.humming(x, skip_bias_add=bias is None)
 
     def apply_scaled_mm(

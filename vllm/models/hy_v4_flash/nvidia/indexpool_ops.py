@@ -422,8 +422,8 @@ def pool_quantize_write(
     )
 
 
-# COUNT follows the context length below the group budget; keep it runtime.
-@triton.jit(do_not_specialize=["COUNT"])
+# COUNT and strides vary with runtime context length; keep them unspecialized.
+@triton.jit(do_not_specialize=["COUNT", "INDEX_ROW", "OUT_ROW"])
 def _expand_groups_kernel(
     Indices,
     Logical,

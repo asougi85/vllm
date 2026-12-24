@@ -146,8 +146,9 @@ def sm89_fp8_paged_mqa_logits(
 
     sm_count = max(1, num_compute_units())
     tiles_cap = max(1, (max_model_len + block_kv - 1) // block_kv)
-    # Round to a power of 2 (capped at 32) to bound JIT variants and keep SM waves even.
-    raw_splits = max(1, min(32, tiles_cap, (sm_count * 2) // max(1, rows)))
+    # Power-of-2 splits up to 256 keep small-batch 64K-256K decode SM-saturated
+    # while bounding Triton JIT specialization count.
+    raw_splits = max(1, min(256, tiles_cap, (sm_count * 4) // max(1, rows)))
     n_splits = 1 << (raw_splits.bit_length() - 1)
 
     _sm89_fp8_paged_mqa_logits_kernel[(rows, n_splits)](
