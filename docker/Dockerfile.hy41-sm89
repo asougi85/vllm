@@ -1,0 +1,113 @@
+# Lightweight SM89 (RTX 4090 / Ada Lovelace) overlay image for Tencent HY4.1-Flash.
+#
+# All HY4.1-Flash SM89 additions and fixes in this fork are pure Python + Triton,
+# so this image layers them directly onto an official vllm/vllm-openai base image
+# in ~3 minutes without compiling C++/CUDA extensions (builds cleanly on free
+# GitHub Actions CPU runners).
+#
+# Build locally:
+#   docker build -f docker/Dockerfile.hy41-sm89 \
+#     --build-arg BASE_IMAGE=vllm/vllm-openai:cu135-nightly \
+#     -t vllm-hy41-sm89:cu135-nightly .
+
+ARG BASE_IMAGE=vllm/vllm-openai:cu135-nightly
+FROM ${BASE_IMAGE}
+
+ARG LMCACHE_SPEC=lmcache>=0.5.8
+ARG VLLM_BUILD_COMMIT=unknown
+
+# Overlay only the Python/Triton files modified or added on feat/hy41-flash-sm89,
+# keeping all precompiled CUDA .so extensions from the base image intact.
+COPY \
+    vllm/_custom_ops.py \
+    /tmp/hy41_overlay/vllm/_custom_ops.py
+COPY \
+    vllm/config/engram.py \
+    /tmp/hy41_overlay/vllm/config/engram.py
+COPY \
+    vllm/distributed/parallel_state.py \
+    /tmp/hy41_overlay/vllm/distributed/parallel_state.py
+COPY \
+    vllm/model_executor/kernels/linear/__init__.py \
+    /tmp/hy41_overlay/vllm/model_executor/kernels/linear/__init__.py
+COPY \
+    vllm/model_executor/kernels/linear/fp8/humming.py \
+    vllm/model_executor/kernels/linear/fp8/marlin.py \
+    /tmp/hy41_overlay/vllm/model_executor/kernels/linear/fp8/
+COPY \
+    vllm/model_executor/layers/attention/mla_attention.py \
+    /tmp/hy41_overlay/vllm/model_executor/layers/attention/mla_attention.py
+COPY \
+    vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors.py \
+    /tmp/hy41_overlay/vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors.py
+COPY \
+    vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors_moe/compressed_tensors_moe.py \
+    /tmp/hy41_overlay/vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors_moe/compressed_tensors_moe.py
+COPY \
+    vllm/model_executor/layers/quantization/compressed_tensors/schemes/compressed_tensors_w4a8_fp8.py \
+    /tmp/hy41_overlay/vllm/model_executor/layers/quantization/compressed_tensors/schemes/compressed_tensors_w4a8_fp8.py
+COPY \
+    vllm/model_executor/layers/quantization/utils/marlin_utils_fp8.py \
+    /tmp/hy41_overlay/vllm/model_executor/layers/quantization/utils/marlin_utils_fp8.py
+COPY \
+    vllm/models/hy_v4/nvidia/attention.py \
+    vllm/models/hy_v4/nvidia/dfly.py \
+    /tmp/hy41_overlay/vllm/models/hy_v4/nvidia/
+COPY \
+    vllm/models/hy_v4_flash/common/engram.py \
+    /tmp/hy41_overlay/vllm/models/hy_v4_flash/common/engram.py
+COPY \
+    vllm/models/hy_v4_flash/nvidia/attention.py \
+    vllm/models/hy_v4_flash/nvidia/compressed_indexer.py \
+    vllm/models/hy_v4_flash/nvidia/indexpool_ops.py \
+    vllm/models/hy_v4_flash/nvidia/sm89.py \
+    vllm/models/hy_v4_flash/nvidia/sm89_mqa_logits.py \
+    /tmp/hy41_overlay/vllm/models/hy_v4_flash/nvidia/
+
+# Keep benchmark & dummy checkpoint generator handy inside the image.
+COPY \
+    tools/make_dummy_hy41_flash.py \
+    benchmarks/kernels/benchmark_hy_v4_flash_sm89.py \
+    /workspace/hy41-sm89/
+
+# 1. Copy overlay files into the active vllm installation directory (works for
+#    both /opt/venv and system site-packages across Python 3.12/3.13/3.14).
+# 2. Upgrade lmcache to >=0.5.8 (--no-deps so torch/triton/CUDA are untouched)
+#    to fix LMCacheMPConnector API mismatch in nightly images.
+# 3. Verify imports & print diagnostic versions at build time.
+RUN set -eux; \
+    VLLM_PKG_DIR=$(python3 -c "import pathlib, vllm; print(pathlib.Path(vllm.__file__).parent)"); \
+    echo "Overlaying HY4.1-Flash SM89 files into ${VLLM_PKG_DIR}"; \
+    cp -rv /tmp/hy41_overlay/vllm/. "${VLLM_PKG_DIR}/"; \
+    rm -rf /tmp/hy41_overlay; \
+    if [ -n "${LMCACHE_SPEC}" ]; then \
+        if command -v uv >/dev/null 2>&1; then \
+            uv pip install --python "$(which python3)" --no-deps --upgrade --only-binary lmcache "${LMCACHE_SPEC}"; \
+        else \
+            python3 -m pip install --no-cache-dir --no-deps --upgrade --only-binary lmcache "${LMCACHE_SPEC}"; \
+        fi; \
+    fi; \
+    python3 -c "\
+import importlib.metadata as m, torch, torch.distributed.distributed_c10d as c10d, vllm; \
+import vllm.models.hy_v4_flash.nvidia.sm89 as sm89; \
+import vllm.models.hy_v4_flash.nvidia.sm89_mqa_logits as mqa; \
+import vllm.distributed.parallel_state as ps; \
+assert hasattr(ps, '_resolve_init_device_id'); \
+print('vllm:', vllm.__version__, 'path:', vllm.__file__); \
+print('torch:', torch.__version__, 'cuda:', torch.version.cuda, 'has__nccl2_device:', hasattr(c10d, '_nccl2_device')); \
+for pkg in ('lmcache', 'humming', 'humming-kernels'): \
+    try: print(pkg + ':', m.version(pkg)) \
+    except m.PackageNotFoundError: print(pkg + ': not installed') \
+"
+
+# Keep lazy NCCL path unless explicitly overridden; parallel_state.py also
+# auto-binds device_id if the base PyTorch uses _nccl2_device().
+ENV TORCH_DIST_USE_NCCL2=0 \
+    VLLM_SM89_FP8_PREFILL_TRITON=1 \
+    VLLM_BUILD_COMMIT=${VLLM_BUILD_COMMIT}
+
+LABEL org.opencontainers.image.title="vLLM HY4.1-Flash SM89" \
+      org.opencontainers.image.description="vLLM OpenAI server with HY4.1-Flash SM89 (RTX 4090) INT4 + DFly2.1 + IndexPool + NUMA Engram + updated LMCache" \
+      org.opencontainers.image.revision="${VLLM_BUILD_COMMIT}"
+
+ENTRYPOINT ["vllm", "serve"]
