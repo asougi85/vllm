@@ -1149,3 +1149,45 @@ def all_reduce_batch_invariant_worker(
 def test_all_reduce_batch_invariant(monkeypatch: pytest.MonkeyPatch):
     tp_size = 4 if torch.accelerator.device_count() >= 4 else 2
     multi_process_parallel(monkeypatch, tp_size, 1, all_reduce_batch_invariant_worker)
+
+
+@ray.remote(num_gpus=1, max_calls=1)
+def default_pg_device_id_binding_worker(
+    monkeypatch: pytest.MonkeyPatch,
+    tp_size: int,
+    pp_size: int,
+    rank: int,
+    distributed_init_port: str,
+):
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setenv("VLLM_DISTRIBUTED_USE_SPLIT_GROUP", "0")
+    monkeypatch.setenv("LOCAL_RANK", "0")
+
+    device = torch.device(f"{current_platform.device_type}:{rank}")
+    torch.accelerator.set_device_index(device)
+    init_test_distributed_environment(
+        tp_size, pp_size, rank, distributed_init_port, local_rank=rank
+    )
+
+    if current_platform.is_cuda_alike():
+        default_pg = torch.distributed.distributed_c10d._get_default_group()
+        assert default_pg.bound_device_id == device, (
+            f"rank {rank}: expected bound_device_id={device}, "
+            f"got {default_pg.bound_device_id}"
+        )
+
+    tensor = torch.full((16,), rank + 1, dtype=torch.float32, device=device)
+    out = tensor_model_parallel_all_reduce(tensor)
+    expected = torch.full(
+        (16,), tp_size * (tp_size + 1) / 2, dtype=torch.float32, device=device
+    )
+    torch.testing.assert_close(out, expected)
+
+
+@multi_gpu_test(num_gpus=2)
+def test_default_pg_binds_device_id_with_local_rank_zero(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Verify default NCCL init binds each worker to its own GPU even when
+    `LOCAL_RANK=0` is inherited from the environment."""
+    multi_process_parallel(monkeypatch, 2, 1, default_pg_device_id_binding_worker)

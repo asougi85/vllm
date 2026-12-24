@@ -25,6 +25,7 @@ If you only need to use the distributed environment without model/pipeline
 
 import contextlib
 import gc
+import os
 import pickle
 import weakref
 from collections import deque, namedtuple
@@ -1831,6 +1832,21 @@ def set_custom_all_reduce(enable: bool):
     _ENABLE_CUSTOM_ALL_REDUCE = enable
 
 
+def _resolve_init_device_id(backend: str, local_rank: int) -> torch.device | None:
+    if not torch.accelerator.is_available() or backend == "gloo":
+        return None
+    from vllm.platforms import current_platform
+
+    if not current_platform.is_cuda_alike():
+        return None
+    visible_device_index = current_platform.logical_device_id_to_visible_device_id(
+        local_rank
+    )
+    if not 0 <= visible_device_index < torch.accelerator.device_count():
+        return None
+    return torch.device(f"cuda:{visible_device_index}")
+
+
 def _init_process_group_for_split_group(
     *,
     backend: str,
@@ -1846,17 +1862,8 @@ def _init_process_group_for_split_group(
     created via `split_group` (which requires the parent communicator to
     be eagerly initialized). Falls back to `gloo` on CPU-only systems.
     """
-    if torch.accelerator.is_available() and backend != "gloo":
-        init_backend = "cpu:gloo,cuda:nccl"
-        from vllm.platforms import current_platform
-
-        visible_device_index = current_platform.logical_device_id_to_visible_device_id(
-            local_rank
-        )
-        device_id: torch.device | None = torch.device(f"cuda:{visible_device_index}")
-    else:
-        init_backend = "gloo"
-        device_id = None
+    device_id = _resolve_init_device_id(backend, local_rank)
+    init_backend = "cpu:gloo,cuda:nccl" if device_id is not None else "gloo"
     torch.distributed.init_process_group(
         backend=init_backend,
         init_method=distributed_init_method if store is None else None,
@@ -2020,6 +2027,10 @@ def init_distributed_environment(
                 rank,
                 distributed_init_method,
             )
+    # local_rank is not available in torch ProcessGroup,
+    # see https://github.com/pytorch/pytorch/issues/122816
+    if local_rank == -1:
+        local_rank = envs.LOCAL_RANK if distributed_init_method == "env://" else rank
     if not torch.distributed.is_initialized():
         logger.info(
             "world_size=%d rank=%d local_rank=%d distributed_init_method=%s backend=%s",
@@ -2048,15 +2059,6 @@ def init_distributed_environment(
                 distributed_init_method.removeprefix("file://"), world_size
             )
         if envs.VLLM_DISTRIBUTED_USE_SPLIT_GROUP:
-            # split_group needs local_rank early to compute device_id for
-            # the eager init. local_rank is not available in torch
-            # ProcessGroup, see https://github.com/pytorch/pytorch/issues/122816
-            if local_rank == -1:
-                local_rank = (
-                    int(envs.LOCAL_RANK)
-                    if distributed_init_method == "env://"
-                    else rank
-                )
             _init_process_group_for_split_group(
                 backend=backend,
                 distributed_init_method=distributed_init_method,
@@ -2067,6 +2069,16 @@ def init_distributed_environment(
                 timeout=timeout,
             )
         else:
+            init_kwargs: dict[str, Any] = {}
+            effective_world_size = (
+                int(os.environ.get("WORLD_SIZE", "1"))
+                if world_size == -1 and distributed_init_method == "env://"
+                else world_size
+            )
+            if effective_world_size > 1:
+                device_id = _resolve_init_device_id(backend, local_rank)
+                if device_id is not None:
+                    init_kwargs["device_id"] = device_id
             # this backend is used for WORLD
             torch.distributed.init_process_group(
                 backend=backend,
@@ -2075,6 +2087,7 @@ def init_distributed_environment(
                 world_size=world_size,
                 rank=rank,
                 timeout=timeout,
+                **init_kwargs,
             )
         if enable_elastic_ep:
             tp_pp_cpu_group = torch.distributed.new_group(
@@ -2090,14 +2103,6 @@ def init_distributed_environment(
 
     if envs.VLLM_DISTRIBUTED_USE_SPLIT_GROUP and torch.accelerator.is_available():
         _validate_default_pg_for_split_group()
-
-    # set the local rank
-    # local_rank is not available in torch ProcessGroup,
-    # see https://github.com/pytorch/pytorch/issues/122816
-    if local_rank == -1:
-        # local rank not set, this usually happens in single-node
-        # setting, where we can use rank as local rank
-        local_rank = envs.LOCAL_RANK if distributed_init_method == "env://" else rank
 
     global _WORLD, _NODE_COUNT, _INNER_DP_WORLD
     if enable_elastic_ep:
