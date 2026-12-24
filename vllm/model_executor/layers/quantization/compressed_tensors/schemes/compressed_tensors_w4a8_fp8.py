@@ -24,6 +24,7 @@ from vllm.model_executor.parameter import (
     PackedvLLMParameter,
 )
 from vllm.scalar_type import scalar_types
+from vllm.utils.import_utils import has_humming
 
 logger = init_logger(__name__)
 
@@ -63,8 +64,9 @@ class CompressedTensorsW4A8Fp8(CompressedTensorsScheme):
 
     @classmethod
     def get_min_capability(cls) -> int:
-        # hopper
-        return 90
+        # Humming supports SM75+ (including SM89 FP8 activations); CUTLASS W4A8
+        # requires Hopper (SM90).
+        return 89 if has_humming() else 90
 
     def create_weights(
         self,

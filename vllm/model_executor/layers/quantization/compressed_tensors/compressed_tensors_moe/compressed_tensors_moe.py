@@ -231,6 +231,29 @@ class CompressedTensorsMoEMethod(FusedMoEMethodBase):
                 weight_quant, input_quant, layer.moe_config
             )
         elif quant_config._is_fp8_w4a8(weight_quant, input_quant):
+            import os
+
+            from vllm.platforms import current_platform
+            from vllm.utils.import_utils import has_humming
+
+            force_w4a16 = os.environ.get("VLLM_W4A8_FALLBACK_W4A16", "0") == "1"
+            needs_w4a16_fallback = (
+                not has_humming()
+                and not current_platform.has_device_capability(90)
+            )
+            if force_w4a16 or needs_w4a16_fallback:
+                from .compressed_tensors_moe_wna16 import (
+                    CompressedTensorsWNA16MoEMethod,
+                )
+
+                logger.info_once(
+                    "Falling back from CompressedTensorsW4A8Fp8MoEMethod to "
+                    "CompressedTensorsWNA16MoEMethod (Marlin W4A16)"
+                )
+                return CompressedTensorsWNA16MoEMethod(
+                    weight_quant, None, layer.moe_config
+                )
+
             from .compressed_tensors_moe_w4a8_fp8 import (
                 CompressedTensorsW4A8Fp8MoEMethod,
             )

@@ -22,18 +22,21 @@ from vllm.utils.deep_gemm import (
     mqa_logits_mx_inputs,
     mqa_logits_use_mx_scales,
 )
-from vllm.utils.math_utils import cdiv
+from vllm.utils.math_utils import cdiv, next_power_of_2
 from vllm.utils.platform_utils import num_compute_units
 
 from ..common.indexpool_cache import POOL_PAGE_SIZE, IndexPoolCache, IndexPoolMetadata
 from .indexpool_ops import pool_quantize_write, quantize_query, select_expand_groups
 from .indexpool_prepare import prepare_groups, write_tails
+from .sm89 import use_sm89_flash_backend
+from .sm89_mqa_logits import sm89_fp8_paged_mqa_logits
 
 
 class FlashCompressedIndexer(nn.Module):
     def __init__(self, vllm_config, config, topk_indices_buffer, prefix):
         super().__init__()
-        if not has_deep_gemm():
+        self._use_sm89_scorer = use_sm89_flash_backend()
+        if not self._use_sm89_scorer and not has_deep_gemm():
             raise RuntimeError("Flash IndexPool requires DeepGEMM paged MQA")
         self.ratio = config.compressed_indexer_compress_ratio
         self.group_budget = config.compressed_indexer_group_topk - 1
@@ -91,7 +94,10 @@ class FlashCompressedIndexer(nn.Module):
             tail=True,
         )
         self.num_sms = num_compute_units()
-        self.varlen = current_platform.is_device_capability_family(100)
+        self.varlen = (
+            not self._use_sm89_scorer
+            and current_platform.is_device_capability_family(100)
+        )
 
     def forward(self, hidden_states, q_c, positions, rope=None):
         output = self.topk_indices_buffer[: hidden_states.shape[0]]
@@ -139,6 +145,7 @@ class FlashCompressedIndexer(nn.Module):
             tokens,
             self.ratio,
         )
+        use_mx_scales = False if self._use_sm89_scorer else mqa_logits_use_mx_scales()
         if raw.shape[0]:
             pool_quantize_write(
                 self.key_projection(raw),
@@ -152,20 +159,29 @@ class FlashCompressedIndexer(nn.Module):
                 group_owner,
                 groups,
                 group_live,
-                mqa_logits_use_mx_scales(),
+                use_mx_scales,
             )
         write_tails(
             keys, positions, tail, tm.block_table, km.query_start_loc, km.seq_lens
+        )
+        padded_heads = (
+            max(16, next_power_of_2(self.num_heads))
+            if self._use_sm89_scorer
+            else (32 if self.num_heads <= 32 else 64)
         )
         quant_q, weights = quantize_query(
             self.query_projection(q_c)[0][:tokens].view(tokens, self.num_heads, 128),
             self.head_weight_projection(hidden_states)[0][:tokens],
             positions[..., :tokens],
             self.rope_parameters,
-            32 if self.num_heads <= 32 else 64,
+            padded_heads,
         )
         quant_q = quant_q[:, None]
-        mx_scales, weights = mqa_logits_mx_inputs(quant_q, None, weights, torch.float32)
+        mx_scales = None
+        if not self._use_sm89_scorer:
+            mx_scales, weights = mqa_logits_mx_inputs(
+                quant_q, None, weights, torch.float32
+            )
         max_seq_len = (
             self.max_model_len
             if get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.FULL
@@ -182,24 +198,34 @@ class FlashCompressedIndexer(nn.Module):
             end = min(tokens, begin + chunk)
             bounds = upper[begin:end]
             lengths = score_lengths[begin:end]
-            indices = owner[begin:end] if self.varlen else None
-            schedule = get_paged_mqa_logits_metadata(
-                lengths, POOL_PAGE_SIZE, self.num_sms, indices=indices
-            )
             table = token_table[begin:end]
-            logits = fp8_fp4_paged_mqa_logits(
-                (
+            if self._use_sm89_scorer:
+                logits = sm89_fp8_paged_mqa_logits(
                     quant_q[begin:end],
-                    mx_scales[begin:end] if mx_scales is not None else None,
-                ),
-                cache.unsqueeze(2),
-                weights[begin:end],
-                lengths,
-                table,
-                schedule,
-                max_model_len=width,
-                indices=indices,
-            )
+                    cache,
+                    weights[begin:end],
+                    lengths,
+                    table,
+                    max_model_len=width,
+                )
+            else:
+                indices = owner[begin:end] if self.varlen else None
+                schedule = get_paged_mqa_logits_metadata(
+                    lengths, POOL_PAGE_SIZE, self.num_sms, indices=indices
+                )
+                logits = fp8_fp4_paged_mqa_logits(
+                    (
+                        quant_q[begin:end],
+                        mx_scales[begin:end] if mx_scales is not None else None,
+                    ),
+                    cache.unsqueeze(2),
+                    weights[begin:end],
+                    lengths,
+                    table,
+                    schedule,
+                    max_model_len=width,
+                    indices=indices,
+                )
             select_expand_groups(
                 logits,
                 bounds,

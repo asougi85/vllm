@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
 from functools import partial
 from typing import TYPE_CHECKING, Any, Literal, cast
 
@@ -969,6 +970,26 @@ class CompressedTensorsConfig(QuantizationConfig):
             return CompressedTensorsW8A8Mxfp8()
 
         if self._is_fp8_w4a8(weight_quant, input_quant):
+            from vllm.utils.import_utils import has_humming
+
+            force_w4a16 = os.environ.get("VLLM_W4A8_FALLBACK_W4A16", "0") == "1"
+            needs_w4a16_fallback = (
+                not has_humming()
+                and not self._check_scheme_supported(90, error=False)
+            )
+            if force_w4a16 or needs_w4a16_fallback:
+                logger.info_once(
+                    "Falling back from W4A8 FP8 linear to WNA16 (Marlin/Humming) "
+                    "for layer %s.",
+                    layer_name,
+                )
+                return CompressedTensorsWNA16(
+                    num_bits=weight_quant.num_bits,
+                    strategy=weight_quant.strategy,
+                    symmetric=weight_quant.symmetric,
+                    group_size=weight_quant.group_size,
+                    layer_name=layer_name,
+                )
             return CompressedTensorsW4A8Fp8(
                 num_bits=weight_quant.num_bits,
                 strategy=weight_quant.strategy,

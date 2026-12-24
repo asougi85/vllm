@@ -332,10 +332,17 @@ class HYV4MLAAttention(nn.Module):
         )
         self.is_sparse = requested_sparse
 
+        from vllm.models.hy_v4_flash.nvidia.sm89 import (
+            FlashSM89SparseBackend,
+            use_sm89_flash_backend,
+        )
+
+        use_sm89_sparse = self.is_sparse and use_sm89_flash_backend()
+
         # Do not silently degrade sparse layers into dense attention. Probe the
         # sparse MLA backend directly and fail fast with the real error.
         kv_cache_dtype = cache_config.cache_dtype if cache_config else "auto"
-        if self.is_sparse:
+        if self.is_sparse and not use_sm89_sparse:
             try:
                 get_attn_backend(
                     head_size=self.kv_lora_rank + self.qk_rope_head_dim,
@@ -483,9 +490,12 @@ class HYV4MLAAttention(nn.Module):
         # holds the local TP shard.
         self.learnable_sink = bool(getattr(config, "learnable_sink", False))
         sinks = None
-        sink_backend: type[AttentionBackend] | None = None
+        sink_backend: type[AttentionBackend] | None = (
+            FlashSM89SparseBackend if use_sm89_sparse else None
+        )
         if self.learnable_sink:
-            sink_backend = self._resolve_sink_backend(kv_cache_dtype)
+            if sink_backend is None:
+                sink_backend = self._resolve_sink_backend(kv_cache_dtype)
             enable_sink = sink_backend is not None
             # The kernels require fp32 sinks; the disabled path keeps the
             # checkpoint dtype since the value is never consumed.

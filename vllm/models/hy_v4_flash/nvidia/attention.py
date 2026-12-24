@@ -78,12 +78,21 @@ class HYV4FlashAttention(HYV4MLAAttention):
         self.topk_snapshot = None
         self.gated_mla = config.gated_mla
         self.learnable_sink = config.learnable_sink
+        from .sm89 import use_sm89_flash_backend
+
         capability = current_platform.get_device_capability()
-        if capability is None or capability.major not in (9, 10, 12):
-            raise NotImplementedError("Flash MLA requires Hopper or Blackwell GPUs")
+        use_sm89 = use_sm89_flash_backend()
+        if not use_sm89 and (capability is None or capability.major not in (9, 10, 12)):
+            raise NotImplementedError(
+                "Flash MLA requires Ada (SM89), Hopper, or Blackwell GPUs"
+            )
         sparse_backend: type[AttentionBackend]
         swa_backend: type[AttentionBackend]
-        if capability.major == 12:
+        if use_sm89:
+            from .sm89 import FlashSM89SparseBackend, FlashSM89SWABackend
+
+            sparse_backend, swa_backend = FlashSM89SparseBackend, FlashSM89SWABackend
+        elif capability is not None and capability.major == 12:
             # RTX 50 / RTX PRO Blackwell and DGX Spark: FlashInfer's SM120 kernels
             from .sm120 import FlashSM120SparseBackend, FlashSM120SWABackend
 
