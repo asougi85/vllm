@@ -2378,6 +2378,8 @@ def ihc_boundary_supported(hc_mult: int, hidden_size: int) -> bool:
         hc_mult == 4
         and hidden_size % 64 == 0
         and hidden_size <= 8192
+        and current_platform.is_cuda()
+        and current_platform.has_device_capability(90)
         and hasattr(torch.ops._C, "ihc_boundary")
     )
 

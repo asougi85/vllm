@@ -1,13 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
 from collections.abc import Sequence
 
 import torch
 
 import vllm.envs as envs
 from vllm.model_executor.layers.quantization.utils.fp8_utils import (
+    per_token_group_quant_fp8,
     process_fp8_weight_block_strategy,
+    w8a8_triton_block_scaled_mm,
 )
 from vllm.model_executor.layers.quantization.utils.marlin_utils_fp8 import (
     apply_fp8_marlin_linear,
@@ -63,6 +66,13 @@ class MarlinFp8LinearKernel(Fp8LinearKernel):
         super().__init__(c, layer_param_names)
         self.block_quant = self.config.weight_quant_key in {kFp8Static128BlockSym}
         self.size_k_first = not self.block_quant
+        self._sm89_hybrid_prefill = (
+            self.block_quant
+            and os.environ.get("VLLM_SM89_FP8_PREFILL_TRITON", "0") == "1"
+            and current_platform.is_device_capability(89)
+        )
+        self._prefill_weight: torch.Tensor | None = None
+        self._prefill_scale: torch.Tensor | None = None
 
     @staticmethod
     def _block_scale_name(layer: torch.nn.Module) -> str:
@@ -76,6 +86,9 @@ class MarlinFp8LinearKernel(Fp8LinearKernel):
             weight, weight_scale = process_fp8_weight_block_strategy(
                 layer.weight, getattr(layer, scale_name)
             )
+            if self._sm89_hybrid_prefill:
+                self._prefill_weight = weight.data.contiguous()
+                self._prefill_scale = weight_scale.data.contiguous()
             # Update layer with new values
             replace_parameter(layer, "weight", weight.data)
             replace_parameter(layer, scale_name, weight_scale.data)
@@ -90,6 +103,25 @@ class MarlinFp8LinearKernel(Fp8LinearKernel):
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        if (
+            self._prefill_weight is not None
+            and self._prefill_scale is not None
+            and x.numel() // x.shape[-1] >= 512
+        ):
+            orig_shape = x.shape[:-1]
+            x_2d = x.reshape(-1, x.shape[-1])
+            qx, xs = per_token_group_quant_fp8(x_2d, 128)
+            out = w8a8_triton_block_scaled_mm(
+                qx,
+                self._prefill_weight,
+                xs,
+                self._prefill_scale,
+                [128, 128],
+                x.dtype,
+            )
+            if bias is not None:
+                out = out + bias
+            return out.reshape(*orig_shape, out.shape[-1])
         if self.block_quant:
             weight_scale = getattr(layer, self._block_scale_name(layer))
         else:
@@ -99,8 +131,9 @@ class MarlinFp8LinearKernel(Fp8LinearKernel):
             weight=layer.weight,
             weight_scale=weight_scale,
             workspace=None,
-            size_n=layer.output_size_per_partition,
-            size_k=layer.input_size_per_partition,
+            size_n=getattr(layer, "output_size_per_partition", None)
+            or layer.output_size,
+            size_k=getattr(layer, "input_size_per_partition", None) or layer.input_size,
             bias=bias,
         )
 

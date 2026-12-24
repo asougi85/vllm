@@ -2311,7 +2311,14 @@ def initialize_model_parallel(
             # Qwen4Exp only shares its PLE table over this group. embedding_across_dp
             # spreads the table's vocab over the DP ranks, so they hold different rows.
             or (
-                is_ple_engram_model(config.model_config)
+                (
+                    is_ple_engram_model(config.model_config)
+                    or config.model_config.architecture
+                    in (
+                        "HYV4FlashForCausalLM",
+                        "HYV4FlashVLForConditionalGeneration",
+                    )
+                )
                 and engram_config.dp_shared_memory
                 and not engram_config.embedding_across_dp
             )

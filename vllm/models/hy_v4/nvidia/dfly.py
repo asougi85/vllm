@@ -634,6 +634,8 @@ class HYV4DFlyForCausalLM(nn.Module):
         if self.has_own_lm_head and self.lm_head is not None:
             named_params.extend(self.lm_head.named_parameters(prefix="lm_head"))
         for name, param in named_params:
+            if param.numel() == 0:
+                continue
             # No checkpoint KV scheme is supported; these backend placeholders
             # retain their initialized unit scales and zero points.
             if ".mla_attn." in name and name.rsplit(".", 1)[-1] in (

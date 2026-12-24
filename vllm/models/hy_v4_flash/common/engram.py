@@ -3,6 +3,11 @@
 """Flash frozen n-gram embeddings with TP head sharding and V2 lookback."""
 
 from collections.abc import Iterable
+import ctypes
+import mmap
+import sys
+import tempfile
+import weakref
 
 import numpy as np
 import torch
@@ -11,6 +16,7 @@ from torch import nn
 
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.distributed import (
+    get_engram_dp_group,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
     tensor_model_parallel_all_reduce,
@@ -30,6 +36,42 @@ from vllm.utils.platform_utils import is_uva_available
 from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
 
 logger = init_logger(__name__)
+
+
+def _gpu_numa_node() -> int:
+    """Return the host NUMA node attached to the current CUDA device, or -1."""
+    if sys.platform != "linux" or not torch.cuda.is_available():
+        return -1
+    try:
+        from cuda.bindings import driver as cu
+
+        err, numa = cu.cuDeviceGetAttribute(
+            cu.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID,
+            torch.cuda.current_device(),
+        )
+        return int(numa) if err == cu.CUresult.CUDA_SUCCESS and numa >= 0 else -1
+    except Exception:
+        return -1
+
+
+def _bind_numa_preferred(pointer: int, num_bytes: int, numa_node: int) -> None:
+    """Best-effort Linux mbind(MPOL_PREFERRED) so Engram pages fault on local RAM."""
+    if sys.platform != "linux" or numa_node < 0 or numa_node >= 64:
+        return
+    try:
+        libnuma = ctypes.CDLL("libnuma.so.1")
+        mask = ctypes.c_ulong(1 << numa_node)
+        # MPOL_PREFERRED=1, MPOL_MF_MOVE=2
+        libnuma.mbind(
+            ctypes.c_void_p(pointer),
+            ctypes.c_size_t(num_bytes),
+            ctypes.c_int(1),
+            ctypes.byref(mask),
+            ctypes.c_ulong(64),
+            ctypes.c_uint(2),
+        )
+    except Exception:
+        pass
 
 
 class FlashEngramLayout:
@@ -198,7 +240,7 @@ class FlashNgramHashState(nn.Module):
 
 
 class FlashEmbedding(nn.Module):
-    def __init__(self, sizes, dim, dtype, cpu_offload):
+    def __init__(self, sizes, dim, dtype, cpu_offload, dp_shared_memory: bool = False):
         super().__init__()
         self.tp_size = get_tensor_model_parallel_world_size()
         self.head_start, self.head_end = head_range(
@@ -210,36 +252,143 @@ class FlashEmbedding(nn.Module):
         self.n_hash_cols = len(sizes)
         self.dim = dim
         self.cpu_offload = cpu_offload
+        self.dp_shared_memory = dp_shared_memory and cpu_offload
         if cpu_offload and not is_uva_available():
             raise RuntimeError("Flash Engram CPU offload requires UVA")
         rows = self.vocab_end - self.vocab_start
         storage = {"device": "cpu", "pin_memory": True} if cpu_offload else {}
         self.embedding = nn.Module()
-        self.embedding.weight = nn.Parameter(
-            torch.empty(
-                (0,) if dtype is None else (rows, dim),
-                dtype=dtype or torch.bfloat16,
-                **storage,
-            ),
-            requires_grad=False,
-        )
+        self._shared_uva_weight: torch.Tensor | None = None
+        self._shared_uva_scale: torch.Tensor | None = None
+        self._shared_is_leader: bool = False
+        if dtype is None:
+            weight_tensor = torch.empty((0,), dtype=torch.bfloat16, **storage)
+        else:
+            shared = self._alloc_dp_shared((rows, dim), dtype)
+            if shared is not None:
+                weight_tensor, self._shared_uva_weight = shared
+            else:
+                weight_tensor = torch.empty((rows, dim), dtype=dtype, **storage)
+        self.embedding.weight = nn.Parameter(weight_tensor, requires_grad=False)
         self.fp8 = dtype == torch.float8_e4m3fn
         self.embedding.register_parameter("weight_scale_inv", None)
         if self.fp8:
+            shared_sc = self._alloc_dp_shared((rows,), torch.bfloat16)
+            if shared_sc is not None:
+                scale_tensor, self._shared_uva_scale = shared_sc
+            else:
+                scale_tensor = torch.empty(rows, dtype=torch.bfloat16, **storage)
             self.embedding.weight_scale_inv = nn.Parameter(
-                torch.empty(rows, dtype=torch.bfloat16, **storage), requires_grad=False
+                scale_tensor, requires_grad=False
             )
         for parameter in self.embedding.parameters():
             set_weight_attrs(parameter, {"weight_loader": self._load_shard})
         self._uva_weight = None
         self._uva_scale = None
         logger.info(
-            "Flash Engram TP table: %d rows x %d, dtype=%s, cpu_offload=%s",
+            "Flash Engram TP table: %d rows x %d, dtype=%s, cpu_offload=%s, "
+            "dp_shared_memory=%s",
             rows,
             dim,
             dtype,
             cpu_offload,
+            self.dp_shared_memory,
         )
+
+    def _alloc_dp_shared(
+        self, shape: tuple[int, ...], dtype: torch.dtype
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        if not self.dp_shared_memory:
+            return None
+        group = get_engram_dp_group()
+        if group is None or group.world_size <= 1:
+            return None
+        num_bytes = int(np.prod(shape)) * torch.empty((), dtype=dtype).element_size()
+        from vllm.models.deepseek_v41.common.engram import (
+            SHM_PATH,
+            DPSharedEngramStorage,
+            _shm_shortfall,
+            register_host_range,
+        )
+
+        my_numa = _gpu_numa_node()
+        all_numas: list[int] = [0] * group.world_size
+        torch.distributed.all_gather_object(all_numas, my_numa, group=group.cpu_group)
+        unique_numas = sorted({n for n in all_numas if n >= 0})
+
+        # On multi-socket hosts, keep one NUMA-local shared copy per socket when
+        # /dev/shm fits so every GPU reads Engram from its local memory channels.
+        use_per_numa = False
+        if len(unique_numas) > 1 and all(n >= 0 for n in all_numas):
+            numa_err = (
+                _shm_shortfall(num_bytes * len(unique_numas))
+                if group.rank_in_group == 0
+                else None
+            )
+            use_per_numa = group.broadcast_object(numa_err) is None
+
+        if use_per_numa:
+            leader_rank = all_numas.index(my_numa)
+            self._shared_is_leader = group.rank_in_group == leader_rank
+            path: str | None = None
+            backing = None
+            if self._shared_is_leader:
+                backing = tempfile.NamedTemporaryFile(
+                    prefix=f"vllm_flash_engram_n{my_numa}_", dir=SHM_PATH
+                )
+                backing.truncate(num_bytes)
+                path = backing.name
+            all_paths: list[str | None] = [None] * group.world_size
+            torch.distributed.all_gather_object(all_paths, path, group=group.cpu_group)
+            my_path = all_paths[leader_rank]
+            assert my_path is not None
+            with open(my_path, "r+b") as fh:
+                mapping = mmap.mmap(fh.fileno(), num_bytes, flags=mmap.MAP_SHARED)
+            torch.distributed.barrier(group=group.cpu_group)
+            if backing is not None:
+                backing.close()
+            owner = np.frombuffer(mapping, dtype=np.uint8)
+            pointer = owner.ctypes.data
+            if self._shared_is_leader:
+                _bind_numa_preferred(pointer, num_bytes, my_numa)
+            tensor = torch.from_numpy(owner)
+            if register_host_range(pointer, num_bytes) != 0 or not tensor.is_pinned():
+                del tensor, owner
+                mapping.close()
+                raise RuntimeError("cudaHostRegister failed for NUMA-local Engram shm")
+            fin = weakref.finalize(
+                owner, DPSharedEngramStorage._unregister, mapping, pointer
+            )
+            fin.atexit = False  # type: ignore[misc]
+            gpu = get_accelerator_view_from_cpu_tensor(tensor)
+            logger.info_once(
+                "Flash Engram NUMA-local DP shared memory active "
+                "(%d sockets x %.2f GiB)",
+                len(unique_numas),
+                num_bytes / (1024**3),
+            )
+            return tensor.view(dtype).view(shape), gpu.view(dtype).view(shape)
+
+        error = _shm_shortfall(num_bytes) if group.rank_in_group == 0 else None
+        error = group.broadcast_object(error)
+        if error is not None:
+            logger.warning_once(
+                "Flash Engram DP shared memory skipped (%s); falling back to "
+                "private pinned host memory. Increase /dev/shm size to share "
+                "Engram tables across DP ranks.",
+                error,
+            )
+            return None
+        self._shared_is_leader = group.rank_in_group == 0
+        host, gpu = DPSharedEngramStorage.share_shm_table(num_bytes, group)
+        if self._shared_is_leader and my_numa >= 0:
+            _bind_numa_preferred(host.data_ptr(), num_bytes, my_numa)
+        logger.info_once(
+            "Flash Engram DP shared memory active across %d DP ranks (%.2f GiB)",
+            group.world_size,
+            num_bytes / (1024**3),
+        )
+        return host.view(dtype).view(shape), gpu.view(dtype).view(shape)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loaded = set()
@@ -281,14 +430,38 @@ class FlashEmbedding(nn.Module):
                 raise ValueError("BF16 Engram table must not have FP8 row scales")
         elif self.embedding.weight.numel() and not self.fp8:
             raise ValueError("BF16 Engram table must not have FP8 row scales")
+        used_shared = (
+            self._shared_uva_weight is not None
+            if is_weight
+            else self._shared_uva_scale is not None
+        )
         if parameter.numel() == 0:
-            parameter.data = torch.empty(
-                (self.vocab_end - self.vocab_start, *expected[1:]),
-                dtype=value.dtype,
-                device=parameter.device,
-                pin_memory=self.cpu_offload,
-            )
-        default_weight_loader(parameter, value[self.vocab_start : self.vocab_end])
+            shape = (self.vocab_end - self.vocab_start, *expected[1:])
+            shared = self._alloc_dp_shared(shape, value.dtype)
+            if shared is not None:
+                parameter.data, gpu_view = shared
+                if is_weight:
+                    self._shared_uva_weight = gpu_view
+                else:
+                    self._shared_uva_scale = gpu_view
+                used_shared = True
+            else:
+                parameter.data = torch.empty(
+                    shape,
+                    dtype=value.dtype,
+                    device=parameter.device,
+                    pin_memory=self.cpu_offload,
+                )
+        if used_shared:
+            group = get_engram_dp_group()
+            assert group is not None
+            if self._shared_is_leader:
+                default_weight_loader(
+                    parameter, value[self.vocab_start : self.vocab_end]
+                )
+            torch.distributed.barrier(group=group.cpu_group)
+        else:
+            default_weight_loader(parameter, value[self.vocab_start : self.vocab_end])
         if is_weight:
             self.fp8 = value.dtype == torch.float8_e4m3fn
         if is_weight and self.fp8 and self.embedding.weight_scale_inv is None:
@@ -309,9 +482,17 @@ class FlashEmbedding(nn.Module):
                 if self.cpu_offload
                 else lambda tensor: tensor
             )
-            self._uva_weight = view(self.embedding.weight)
+            self._uva_weight = (
+                self._shared_uva_weight
+                if self._shared_uva_weight is not None
+                else view(self.embedding.weight)
+            )
             if self.fp8:
-                self._uva_scale = view(self.embedding.weight_scale_inv)
+                self._uva_scale = (
+                    self._shared_uva_scale
+                    if self._shared_uva_scale is not None
+                    else view(self.embedding.weight_scale_inv)
+                )
         return self._uva_weight, self._uva_scale
 
 
@@ -343,14 +524,9 @@ class FlashEngram(nn.Module):
         index = layout.layer_ids.index(layer_id)
         sizes = [p for order in layout.primes[index] for p in order]
         storage = vllm_config.engram_config
-        if (
-            storage.disk_offload
-            or storage.embedding_across_dp
-            or storage.dp_shared_memory
-        ):
+        if storage.disk_offload or storage.embedding_across_dp:
             raise ValueError(
-                "Flash Engram requires private DP replicas with TP-local tables; "
-                "DP sharing, cross-DP sharding and disk offload are unsupported"
+                "Flash Engram does not support cross-DP sharding or disk offload"
             )
         dtype = None
         if loads_dummy_weights(vllm_config):
@@ -358,7 +534,11 @@ class FlashEngram(nn.Module):
                 torch.float8_e4m3fn if config.engram_fp8_embedding else torch.bfloat16
             )
         self.multi_head_embedding = FlashEmbedding(
-            sizes, layout.head_dim, dtype, storage.cpu_offload
+            sizes,
+            layout.head_dim,
+            dtype,
+            storage.cpu_offload,
+            dp_shared_memory=bool(storage.dp_shared_memory),
         )
         self.hidden_size, self.hc_mult = config.hidden_size, config.hc_mult
         local = self.multi_head_embedding

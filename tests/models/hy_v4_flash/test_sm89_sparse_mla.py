@@ -102,7 +102,7 @@ def test_sm89_backend_metadata_and_capabilities(monkeypatch) -> None:
     ("num_heads", "topk", "num_tokens", "num_splits", "is_fp8", "use_sink"),
     list(
         itertools.product(
-            [8, 16, 32],
+            [8, 16, 32, 64],
             [512, 2048],
             [1, 8],
             [1, 4],

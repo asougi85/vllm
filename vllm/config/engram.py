@@ -169,7 +169,7 @@ class EngramConfig:
                 "embeddings and non-empty n-gram layer ids."
             )
         if model_config.architecture in _FLASH_ENGRAM_ARCHITECTURES:
-            for option in ("dp_shared_memory", "embedding_across_dp", "disk_offload"):
+            for option in ("embedding_across_dp", "disk_offload"):
                 if getattr(self, option):
                     raise ValueError(f"Flash Engram does not support {option}")
         if self.disk_offload:
@@ -209,10 +209,6 @@ class EngramConfig:
                 and not self.peer_group_size
                 and parallel_config.data_parallel_size > 1
                 and not parallel_config.enable_elastic_ep
-                and (
-                    model_config is None
-                    or model_config.architecture not in _FLASH_ENGRAM_ARCHITECTURES
-                )
             )
 
     def verify_parallel_config(self, parallel_config: "ParallelConfig") -> None:

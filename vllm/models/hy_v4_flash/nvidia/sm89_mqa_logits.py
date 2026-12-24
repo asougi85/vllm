@@ -145,9 +145,10 @@ def sm89_fp8_paged_mqa_logits(
     max_blocks = block_tables.shape[1]
 
     sm_count = max(1, num_compute_units())
-    tiles_cap = (max_model_len + block_kv - 1) // block_kv
-    # Keep grid[1] bounded while saturating SMs for both decode and prefill.
-    n_splits = max(1, min(sm_count * 2, tiles_cap, max(1, (sm_count * 4) // rows)))
+    tiles_cap = max(1, (max_model_len + block_kv - 1) // block_kv)
+    # Round to a power of 2 (capped at 32) to bound JIT variants and keep SM waves even.
+    raw_splits = max(1, min(32, tiles_cap, (sm_count * 2) // max(1, rows)))
+    n_splits = 1 << (raw_splits.bit_length() - 1)
 
     _sm89_fp8_paged_mqa_logits_kernel[(rows, n_splits)](
         q_fp8,

@@ -103,8 +103,8 @@ def prepare_fp8_layer_for_marlin(
             "be used leveraging the Marlin kernel. This may degrade "
             "performance for compute-heavy workloads."
         )
-    part_size_n = layer.output_size_per_partition
-    part_size_k = layer.input_size_per_partition
+    part_size_n = getattr(layer, "output_size_per_partition", None) or layer.output_size
+    part_size_k = getattr(layer, "input_size_per_partition", None) or layer.input_size
     weight_block_size = getattr(layer, "weight_block_size", None)
     group_size = -1 if weight_block_size is None else weight_block_size[1]
     padded_n, padded_k = marlin_padded_nk(part_size_n, part_size_k, group_size)
@@ -407,8 +407,8 @@ def prepare_mxfp8_layer_for_marlin(layer: torch.nn.Module) -> None:
       - weight_scale: [N, K//32] uint8 (e8m0 encoded)
       - input_size_per_partition / output_size_per_partition
     """
-    part_size_n = layer.output_size_per_partition
-    part_size_k = layer.input_size_per_partition
+    part_size_n = getattr(layer, "output_size_per_partition", None) or layer.output_size
+    part_size_k = getattr(layer, "input_size_per_partition", None) or layer.input_size
     group_size = 32  # MX standard block size
     padded_n, padded_k = marlin_padded_nk(part_size_n, part_size_k, group_size)
 

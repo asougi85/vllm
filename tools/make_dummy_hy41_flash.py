@@ -42,17 +42,20 @@ def _pack_sym_int4_uint4b8(
 def _quant_fp8_block128(
     weight_bf16: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Quantize `[N, K]` BF16 weight to 128x128 block FP8 E4M3."""
+    """Quantize `[N, K]` BF16 weight to 128x128 block FP8 E4M3 (pad-safe)."""
     n, k = weight_bf16.shape
-    assert n % 128 == 0 and k % 128 == 0
-    blocks = weight_bf16.float().view(n // 128, 128, k // 128, 128)
+    nb, kb = (n + 127) // 128, (k + 127) // 128
+    padded = torch.zeros((nb * 128, kb * 128), dtype=torch.float32)
+    padded[:n, :k] = weight_bf16.float()
+    blocks = padded.view(nb, 128, kb, 128)
     amax = blocks.abs().amax(dim=(1, 3)).clamp(min=1e-4)
     scale = (amax / 448.0).to(torch.float32)
     q = (
         (blocks / scale[:, None, :, None])
         .clamp(-448.0, 448.0)
         .to(torch.float8_e4m3fn)
-        .reshape(n, k)
+        .reshape(nb * 128, kb * 128)[:n, :k]
+        .contiguous()
     )
     return q, scale
 
@@ -172,18 +175,19 @@ def build_dummy_checkpoint(output_dir: Path, mode: str, seed: int) -> None:
     v_head_dim = 256
     hc_mult = 4
     num_layers = 4
-    # Layer 0: dense+SWA, Layer 1: sparse+MoE, Layer 2: SWA+MoE, Layer 3: sparse+MoE
+    # Layer 0: dense+SWA, Layer 1: MoE+SWA, Layer 2: MoE+Sparse, Layer 3: MoE+Sparse
+    # Keeping both sparse layers on the second half lets even PP=2 run DFly2.1 directly.
     layer_types = [
         "sliding_attention",
-        "indexed_attention",
         "sliding_attention",
+        "indexed_attention",
         "indexed_attention",
     ]
     mlp_layer_types = ["dense", "sparse", "sparse", "sparse"]
-    # DFly2.1: 2 draft layers reusing sparse layers 1 and 3 (both on last stage if PP=2)
+    # DFly2.1: 2 draft layers reusing sparse layers 2 and 3 (both on last stage for PP=2)
     dfly_layers = 2
-    dfly_target_kv = [1, 3]
-    dfly_target_index = [1, 3]
+    dfly_target_kv = [2, 3]
+    dfly_target_index = [2, 3]
     dfly_inter = 1024
     lc_rank = 256
     lc_inter = 512
@@ -211,6 +215,9 @@ def build_dummy_checkpoint(output_dir: Path, mode: str, seed: int) -> None:
         "model_type": "hy_v4_flash",
         "torch_dtype": "bfloat16",
         "vocab_size": vocab_size,
+        "pad_token_id": 0,
+        "bos_token_id": 2,
+        "eos_token_id": 3,
         "hidden_size": hidden_size,
         "intermediate_size": dense_inter,
         "moe_intermediate_size": moe_inter,
@@ -393,6 +400,9 @@ def build_dummy_checkpoint(output_dir: Path, mode: str, seed: int) -> None:
             )
         else:
             tensors[f"{lp}.mlp.gate.weight"] = _rand_bf16(num_experts, hidden_size)
+            tensors[f"{lp}.mlp.gate.e_score_correction_bias"] = torch.zeros(
+                num_experts, dtype=torch.float32
+            )
             _add_linear(
                 tensors,
                 f"{lp}.mlp.routed_expert_down_proj",
@@ -515,7 +525,7 @@ def build_dummy_checkpoint(output_dir: Path, mode: str, seed: int) -> None:
             tensors, f"{lp}.self_attn.o_proj", hidden_size, num_heads * v_head_dim, attn_q
         )
         tensors[f"{lp}.self_attn.learnable_sink_param"] = torch.zeros(
-            num_heads, dtype=torch.float32
+            num_heads, dtype=torch.bfloat16
         )
         tensors[f"{lp}.self_attn.post_proj_norm.weight"] = torch.ones(
             hidden_size, dtype=torch.bfloat16
@@ -576,24 +586,22 @@ def build_dummy_checkpoint(output_dir: Path, mode: str, seed: int) -> None:
     save_file(tensors, str(output_dir / "model.safetensors"))
 
     # Minimal tokenizer files so vLLM can load the checkpoint standalone.
-    vocab = {f"<tok_{i}>": i for i in range(vocab_size)}
-    vocab["<pad>"] = 0
-    vocab["<mask>"] = 1
-    vocab["<bos>"] = 2
-    vocab["<eos>"] = 3
+    specials = ("<pad>", "<mask>", "<bos>", "<eos>", "[UNK]")
+    vocab = {tok: i for i, tok in enumerate(specials)}
+    vocab.update({f"<tok_{i}>": i for i in range(len(specials), vocab_size)})
     tokenizer = {
         "version": "1.0",
         "truncation": None,
         "padding": None,
         "added_tokens": [
             {"id": i, "content": tok, "single_word": False, "lstrip": False, "rstrip": False, "normalized": False, "special": True}
-            for i, tok in enumerate(("<pad>", "<mask>", "<bos>", "<eos>"))
+            for i, tok in enumerate(specials)
         ],
         "normalizer": None,
         "pre_tokenizer": {"type": "Whitespace"},
         "post_processor": None,
         "decoder": None,
-        "model": {"type": "WordLevel", "vocab": vocab, "unk_token": "<pad>"},
+        "model": {"type": "WordLevel", "vocab": vocab, "unk_token": "[UNK]"},
     }
     (output_dir / "tokenizer.json").write_text(
         json.dumps(tokenizer, indent=2), encoding="utf-8"
@@ -605,7 +613,7 @@ def build_dummy_checkpoint(output_dir: Path, mode: str, seed: int) -> None:
                 "bos_token": "<bos>",
                 "eos_token": "<eos>",
                 "pad_token": "<pad>",
-                "unk_token": "<pad>",
+                "unk_token": "[UNK]",
             },
             indent=2,
         ),

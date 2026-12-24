@@ -49,6 +49,7 @@ from vllm.v1.attention.backends.mla.sparse_utils import (
     flat_kv_row_view,
     triton_convert_req_index_to_global_index,
 )
+from vllm.v1.attention.ops.metadata import compute_token_to_req_indices
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec
 from vllm.v1.worker.workspace import (
     current_workspace_manager,
@@ -59,10 +60,15 @@ if TYPE_CHECKING:
     from vllm.model_executor.models.deepseek_v2 import Indexer
 
 _LOG2E = 1.4426950408889634
-_BLOCK_H = 16
 _BLOCK_K = 32
 _MAX_SPLITS = 16
 _FP8_DS_MLA_ROW_BYTES = 656
+
+
+def _select_block_h(num_heads: int) -> int:
+    # Tile 32 heads per CTA when available to halve KV reads per head group
+    # (critical for HY4.1-Flash's 32-head sparse and 64-head SWA layers).
+    return 32 if num_heads >= 32 else 16
 
 
 def use_sm89_flash_backend() -> bool:
@@ -82,7 +88,7 @@ def _compute_num_splits(
     """Static, CUDA-graph-safe Split-K heuristic targeting SM89 occupancy."""
     if num_tokens <= 0 or topk <= _BLOCK_K * 2:
         return 1
-    head_groups = cdiv(num_heads, _BLOCK_H)
+    head_groups = cdiv(num_heads, _select_block_h(num_heads))
     base_ctas = num_tokens * head_groups
     target_ctas = max(1, sm_count) * 2
     if base_ctas >= target_ctas:
@@ -281,7 +287,7 @@ def _sparse_mla_stage1_kernel(
             sink = tl.load(sinks_ptr + h_offs, mask=h_mask, other=float("-inf")).to(
                 tl.float32
             )
-            sink_log2 = sink * _LOG2E
+            sink_log2 = sink * 1.4426950408889634
             m_total = tl.maximum(m_i, sink_log2)
             m_total_safe = tl.where(m_total > -1e30, m_total, 0.0)
             scale_old = tl.where(m_i > -1e30, tl.exp2(m_i - m_total_safe), 0.0)
@@ -372,7 +378,7 @@ def _sparse_mla_merge_kernel(
     lse_base = mid_lse_ptr + tok_id * mid_lse_stride_t + head_id
     m_max = float("-inf")
     if HAS_SINK:
-        sink_log2 = tl.load(sinks_ptr + head_id).to(tl.float32) * _LOG2E
+        sink_log2 = tl.load(sinks_ptr + head_id).to(tl.float32) * 1.4426950408889634
         m_max = sink_log2
     else:
         sink_log2 = float("-inf")
@@ -479,7 +485,8 @@ def sm89_sparse_mla_fwd(
         assert sinks.dtype == torch.float32 and sinks.shape == (num_heads,)
         sinks = sinks.contiguous()
 
-    head_groups = cdiv(num_heads, _BLOCK_H)
+    block_h = _select_block_h(num_heads)
+    head_groups = cdiv(num_heads, block_h)
     scale_log2 = float(scale) * _LOG2E
 
     if num_splits == 1:
@@ -544,13 +551,13 @@ def sm89_sparse_mla_fwd(
         num_kv_rows,
         NUM_HEADS=num_heads,
         NUM_HEAD_GROUPS=head_groups,
-        BLOCK_H=_BLOCK_H,
+        BLOCK_H=block_h,
         BLOCK_K=_BLOCK_K,
         NUM_SPLITS=num_splits,
         IS_FP8_DS_MLA=is_fp8_ds_mla,
         HAS_VALID_COUNTS=has_valid_counts,
         HAS_SINK=has_sink,
-        num_warps=4,
+        num_warps=8 if (block_h == 32 and num_splits > 1) else 4,
         num_stages=2,
     )
 
@@ -586,6 +593,7 @@ class FlashSM89MetadataBuilder(SparseMLACommonMetadataBuilder[FlashSM89Metadata]
 
     metadata_cls = FlashSM89Metadata
     _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_BATCH
+    supports_draft_decode_metadata_update = True
 
     @classmethod
     def get_varlen_cudagraph_max_query_len(
@@ -594,6 +602,16 @@ class FlashSM89MetadataBuilder(SparseMLACommonMetadataBuilder[FlashSM89Metadata]
         kv_cache_spec: KVCacheSpec,
     ) -> int | None:
         return max_decode_query_len(vllm_config)
+
+    def update_draft_decode_metadata(self, metadata: FlashSM89Metadata) -> None:
+        num_tokens = metadata.num_decode_tokens
+        if num_tokens:
+            compute_token_to_req_indices(
+                metadata.query_start_loc,
+                metadata.req_id_per_token,
+                num_tokens,
+                num_tokens,
+            )
 
     def __init__(
         self,
@@ -688,14 +706,15 @@ class FlashSM89Impl(SparseMLACommonImpl[FlashSM89Metadata]):
             return
         vllm_config = get_current_vllm_config()
         max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
-        head_groups = cdiv(self.num_heads, _BLOCK_H)
-        # Split-K only activates when num_tokens * head_groups < 2 * sm_count.
-        max_split_tokens = min(
-            max_tokens, max(1, cdiv(self._sm_count * 2, head_groups))
+        head_groups = cdiv(self.num_heads, _select_block_h(self.num_heads))
+        # Split-K bounds num_tokens * num_splits * head_groups < 4 * sm_count.
+        max_tok_splits = min(
+            max_tokens * _MAX_SPLITS,
+            max(_MAX_SPLITS, cdiv(self._sm_count * 4, head_groups)),
         )
         current_workspace_manager().get_simultaneous(
-            ((max_split_tokens * _MAX_SPLITS * self.num_heads * 512,), torch.float32),
-            ((max_split_tokens * _MAX_SPLITS * self.num_heads,), torch.float32),
+            ((max_tok_splits * self.num_heads * 512,), torch.float32),
+            ((max_tok_splits * self.num_heads,), torch.float32),
         )
 
     def _get_split_workspace(
@@ -772,7 +791,6 @@ class FlashSM89Impl(SparseMLACommonImpl[FlashSM89Metadata]):
                 BLOCK_STRIDE_ROWS=block_stride_rows,
                 NUM_TOPK_TOKENS=topk_indices.shape[1],
                 return_valid_counts=True,
-                compact_to_front=True,
             ),
         )
         return (
