@@ -122,12 +122,15 @@ def detect_token_suffix(tokenizer: TokenizerLike) -> str:
     structural_token_re = re.compile(
         r"<(?:think|tool_calls|tool_call|arg_key|arg_value)(:[^\s>]+)?>"
     )
+    fallback: str | None = None
     for token in tokenizer.get_vocab():
         match = structural_token_re.fullmatch(token)
         if match:
-            return match.group(1) or ""
+            if match.group(1):
+                return match.group(1)
+            fallback = ""
 
-    return ""
+    return fallback or ""
 
 
 # =============================================================================
@@ -1190,10 +1193,16 @@ def _tools_to_plain(tools) -> list[ToolSchema] | None:
     """Convert tool-schema objects into plain dicts for the extractor."""
     if not tools:
         return None
-    return [
-        ToolSchema(name=t.function.name, parameters=t.function.parameters)
-        for t in tools
-    ]
+    plain: list[ToolSchema] = []
+    for t in tools:
+        fn = getattr(t, "function", None)
+        if fn is not None:
+            plain.append(ToolSchema(name=fn.name, parameters=fn.parameters))
+        elif getattr(t, "type", None) == "function" and hasattr(t, "name"):
+            plain.append(
+                ToolSchema(name=t.name, parameters=getattr(t, "parameters", None))
+            )
+    return plain or None
 
 
 class HYV4ToolParser(ToolParser):

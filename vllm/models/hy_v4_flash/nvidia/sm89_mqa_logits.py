@@ -90,7 +90,11 @@ def _sm89_fp8_paged_mqa_logits_kernel(
         s = tl.dot(kv, tl.trans(q), out_dtype=tl.float32)
         s = tl.maximum(s, 0.0) * w[None, :]
         score = tl.sum(s, axis=1) * sc
-        tl.store(out_row + pos, score, mask=mask_pos)
+        tl.store(
+            out_row + pos,
+            tl.where(blk_ok, score, float("-inf")),
+            mask=pos < seq_len,
+        )
 
 
 def sm89_fp8_paged_mqa_logits(

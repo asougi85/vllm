@@ -102,10 +102,10 @@ class HummingFp8LinearKernel(Fp8LinearKernel):
                 and os.environ.get("VLLM_SM89_FP8_PREFILL_TRITON", "0") == "1"
                 and current_platform.is_device_capability(89)
             ):
-                self._prefill_weight = layer.weight.data.contiguous()
-                self._prefill_scale = getattr(
-                    layer, name_map["weight_scale"]
-                ).data.contiguous()
+                self._prefill_weight = layer.weight.data.contiguous().clone()
+                self._prefill_scale = (
+                    getattr(layer, name_map["weight_scale"]).data.contiguous().clone()
+                )
 
         convert_linear_layer_to_humming_standard(layer=layer, name_map=name_map)
         self.humming = prepare_humming_linear(layer, quant_config)

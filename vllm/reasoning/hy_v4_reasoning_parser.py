@@ -64,12 +64,15 @@ def detect_token_suffix(tokenizer: TokenizerLike) -> str:
     structural_token_re = re.compile(
         r"<(?:think|tool_calls|tool_call|arg_key|arg_value)(:[^\s>]+)?>"
     )
+    fallback: str | None = None
     for token in tokenizer.get_vocab():
         match = structural_token_re.fullmatch(token)
         if match:
-            return match.group(1) or ""
+            if match.group(1):
+                return match.group(1)
+            fallback = ""
 
-    return ""
+    return fallback or ""
 
 
 class HYV4ReasoningExtractor:
@@ -266,7 +269,7 @@ class HYV4ReasoningParser(ReasoningParser):
                 kwargs.get("reasoning_effort") or DEFAULT_REASONING_EFFORT
             )
         logger.debug("reasoning_effort for choosing parser: %s", reasoning_effort)
-        thinking = reasoning_effort != "no_think"
+        thinking = reasoning_effort not in ("no_think", "none")
 
         self._extractor = build_reasoning_extractor(tokenizer, thinking=thinking)
         self._streaming_content_ids: list[int] | None = None

@@ -621,6 +621,9 @@ class FlashSM89MetadataBuilder(SparseMLACommonMetadataBuilder[FlashSM89Metadata]
         device: torch.device,
     ) -> None:
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        layer = vllm_config.compilation_config.static_forward_context[layer_names[0]]
+        if getattr(layer, "topk_buffer_width", None) is not None:
+            self.topk_tokens = layer.topk_buffer_width
         num_q_heads = vllm_config.model_config.get_num_attention_heads(
             vllm_config.parallel_config
         )

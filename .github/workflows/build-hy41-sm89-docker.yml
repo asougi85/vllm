@@ -6,17 +6,17 @@ on:
       base_image:
         description: "Base official vllm/vllm-openai image"
         required: true
-        default: "vllm/vllm-openai:cu135-nightly"
+        default: "vllm/vllm-openai:hy41-flash"
         type: string
       image_tag:
-        description: "Output tag on GHCR (e.g. cu135-nightly, cu130-nightly)"
+        description: "Output tag on GHCR (e.g. hy41-flash, cu135-nightly)"
         required: true
-        default: "cu135-nightly"
+        default: "hy41-flash"
         type: string
       lmcache_spec:
         description: "LMCache pip spec to upgrade (empty to skip)"
         required: false
-        default: "lmcache>=0.5.8"
+        default: "lmcache>=0.6.0rc2"
         type: string
   push:
     branches:
@@ -29,6 +29,9 @@ on:
       - "vllm/distributed/parallel_state.py"
       - "vllm/config/engram.py"
       - "vllm/model_executor/kernels/linear/**"
+      - "vllm/reasoning/hy_v4_reasoning_parser.py"
+      - "vllm/renderers/base.py"
+      - "vllm/tool_parsers/hy_v4_tool_parser.py"
       - "vllm/_custom_ops.py"
 
 permissions:
@@ -63,9 +66,9 @@ jobs:
         id: meta
         run: |
           OWNER_LOWER=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
-          BASE_IMG="${{ inputs.base_image || 'vllm/vllm-openai:cu135-nightly' }}"
-          TAG="${{ inputs.image_tag || 'cu135-nightly' }}"
-          LMCACHE="${{ inputs.lmcache_spec || 'lmcache>=0.5.8' }}"
+          BASE_IMG="${{ inputs.base_image || 'vllm/vllm-openai:hy41-flash' }}"
+          TAG="${{ inputs.image_tag || 'hy41-flash' }}"
+          LMCACHE="${{ inputs.lmcache_spec || 'lmcache>=0.6.0rc2' }}"
           SHORT_SHA="${GITHUB_SHA::8}"
           echo "image=ghcr.io/${OWNER_LOWER}/vllm-hy41-sm89" >> "$GITHUB_OUTPUT"
           echo "base_image=${BASE_IMG}" >> "$GITHUB_OUTPUT"

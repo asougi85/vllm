@@ -648,7 +648,8 @@ class BaseRenderer(ABC, Generic[_T]):
         config = template_config or self.chat_template_config
         template = chat_params.chat_template
         content_format = chat_params.chat_template_content_format
-        effort = chat_params.reasoning_effort
+        raw_effort = chat_params.reasoning_effort
+        effort = raw_effort
         template_defaults = None
         if config is not None:
             template = template or config.chat_template
@@ -662,7 +663,10 @@ class BaseRenderer(ABC, Generic[_T]):
         kwargs = filter_unset_kwargs(chat_params.chat_template_kwargs)
         if effort is not None:
             kwargs = merge_kwargs(kwargs, {"reasoning_effort": effort})
-            kwargs.setdefault("enable_thinking", effort != "none")
+            kwargs.setdefault(
+                "enable_thinking",
+                raw_effort != "none" and effort not in ("none", "no_think", "off"),
+            )
         if template_defaults:
             kwargs = template_defaults | kwargs
 

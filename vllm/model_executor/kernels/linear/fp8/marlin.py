@@ -87,8 +87,8 @@ class MarlinFp8LinearKernel(Fp8LinearKernel):
                 layer.weight, getattr(layer, scale_name)
             )
             if self._sm89_hybrid_prefill:
-                self._prefill_weight = weight.data.contiguous()
-                self._prefill_scale = weight_scale.data.contiguous()
+                self._prefill_weight = weight.data.contiguous().clone()
+                self._prefill_scale = weight_scale.data.contiguous().clone()
             # Update layer with new values
             replace_parameter(layer, "weight", weight.data)
             replace_parameter(layer, scale_name, weight_scale.data)
