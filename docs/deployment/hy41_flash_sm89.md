@@ -24,24 +24,30 @@ LMCache 512 GB L1 缓存、`fp8_ds_mla` KV、`hy_v4` 工具/思考解析器与 `
 
 ## 2. 启动 LMCache Standalone（512 GB L1，共用）
 
-直接复用同一个 `ghcr.io/asougi85/vllm-hy41-sm89:hy41-flash` 镜像改 `--entrypoint lmcache` 启动，
-确保服务端与客户端同为 `lmcache >= 0.6.0rc2`（**必须指定 `--eviction-policy LRU`**）：
+使用官方 `lmcache:standalone`（`latest` / `>=0.6.0`）镜像启动服务端（**必须加 `--eviction-policy LRU`、`--ipc=host`、`--pid=host` 与 `-v /tmp:/tmp`**，保证两个容器之间能通过 Unix socket 共享 FD 通道）：
 
 ```bash
 docker run -d --name lmcache-server --restart unless-stopped \
   --gpus all \
   --ipc=host \
+  --pid=host \
   --network=host \
+  -v /tmp:/tmp \
   --ulimit memlock=-1 \
   --ulimit stack=67108864 \
-  --entrypoint lmcache \
-  ghcr.io/asougi85/vllm-hy41-sm89:hy41-flash \
-  server \
+  lmcache/standalone:latest \
   --host 127.0.0.1 \
   --port 5555 \
   --l1-size-gb 512 \
   --eviction-policy LRU
 ```
+
+> 若仍遇到 `no fd was delivered for export id ... on the fd channel`，说明两端 CUDA VMM FD 导出不兼容，给 `lmcache-server` 加上 `--no-isolated-ipc`，并在 vLLM 的 `kv_connector_extra_config` 里加上 `"lmcache.mp.use_vmm_api":false` 退回标准 CUDA IPC。
+> 核对两端 `lmcache` 版本：
+> ```bash
+> docker exec lmcache-server python3 -c "import importlib.metadata as m; print('server:', m.version('lmcache'))"
+> docker exec vllm-hy41-pp2  python3 -c "import importlib.metadata as m; print('client:', m.version('lmcache'))"
+> ```
 
 ---
 
@@ -61,7 +67,9 @@ docker run -d --name lmcache-server --restart unless-stopped \
 docker run -d --name vllm-hy41-pp8 --restart unless-stopped \
   --gpus all \
   --ipc=host \
+  --pid=host \
   --network=host \
+  -v /tmp:/tmp \
   --ulimit memlock=-1 \
   --ulimit stack=67108864 \
   -v /data/models:/models:ro \
@@ -110,7 +118,9 @@ docker run -d --name vllm-hy41-pp8 --restart unless-stopped \
 docker run -d --name vllm-hy41-pp2 --restart unless-stopped \
   --gpus all \
   --ipc=host \
+  --pid=host \
   --network=host \
+  -v /tmp:/tmp \
   --ulimit memlock=-1 \
   --ulimit stack=67108864 \
   -v /data/models:/models:ro \
@@ -292,6 +302,28 @@ curl -s http://127.0.0.1:8000/v1/responses \
     }]
   }' | jq '.output'
 ```
+
+### 5.5 真实业务 DFly2.1 接受率与速度诊断
+
+`--dataset-name random` 是纯随机噪声，会导致 DFly2.1 接受率接近 0%（单请求掉回每步 1 token 的保底速度）。用下面两条命令实测真实中文/代码下的 DFly2.1 接受长度与真实速度：
+
+```bash
+# 1) 发一条真实中文/代码长输出请求
+curl -s http://127.0.0.1:8000/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "Hy4.1-flash-INT4",
+    "reasoning_effort": "high",
+    "max_tokens": 512,
+    "messages": [{"role": "user", "content": "请用 Python 实现一个完整的 LRU 缓存并详细解释每一步的时间复杂度。"}]
+  }' | jq '{usage, preview: (.choices[0].message.content // .choices[0].message.reasoning | .[0:120])}'
+
+# 2) 查看 DFly2.1 真实接受率、吞吐和 CUDA Graph 状态
+docker logs --tail 60 $CONTAINER | grep -E "SpecDecoding metrics|Avg generation throughput|Graph capturing|External prefix cache"
+```
+
+- 正常情况：真实中文/代码请求下 `Mean acceptance length` 应达到 **`2.5–3.5`**，单请求速度比 `random` 压测高 2–3 倍；
+- 异常情况：若真实中文/代码请求下 `Mean acceptance length` 仍接近 **`1.00`**（接受率 < 10%），说明 DFly2.1 草稿预测出现数值/对齐异常，需把 `SpecDecoding metrics` 完整日志导出进一步定位。
 
 ---
 
