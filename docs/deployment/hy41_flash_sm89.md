@@ -18,7 +18,7 @@ LMCache 512 GB L1 缓存、`fp8_ds_mla` KV、`hy_v4` 工具/思考解析器与 `
    ```
 2. **确认模型路径与物理卡号**
    - 下文默认模型目录挂载为 `/data/models/Hy4.1-flash-INT4` → 容器内 `/models/Hy4.1-flash-INT4`。
-   - 下文 `CUDA_VISIBLE_DEVICES` 默认假设 **0,1,2,3 为满速卡（PCIe 4.0 x16/x8）**、**4,5,6,7 为降速卡（PCIe 4.0 x1）**，请先用 `nvidia-smi topo -m` / `lspci` 核对实际卡号后按位替换。
+   - 下文 `CUDA_VISIBLE_DEVICES` 已按实机拓扑填好：**满速卡 `0, 2, 5, 6`（PCIe 4.0 x16/x8）**、**降速卡 `1, 3, 4, 7`（PCIe 4.0 x1）**，可直接复制使用。
 
 ---
 
@@ -53,7 +53,7 @@ docker run -d --name lmcache-server --restart unless-stopped \
 
 - 零 EP All-to-All 通信，彻底避开 1x 慢卡上的高频集合同步瓶颈；
 - `VLLM_PP_LAYER_PARTITION=6,6,6,6,5,5,5,3`：给最后一级 `PP7` 少分目标层以平衡 5 层 DFly 草稿层与 `lm_head`；
-- 快卡放在 `PP0/PP1/PP2` 与 `PP7`（`CUDA_VISIBLE_DEVICES=0,1,2,4,5,6,7,3`）；
+- 满速卡放在首尾重负载段 `PP0/PP1`（Embed/Vision/Engram）与 `PP6/PP7`（5 层 DFly + `lm_head`），同时将 `{0,1,2,3}` 与 `{4,5,6,7}` 各自聚在同一半区减少跨 NUMA 跳转（`CUDA_VISIBLE_DEVICES=0,2,1,3,4,7,5,6`）；
 - `DP=1` 下 `--max-num-seqs 64` 以保证 32+ 并发不排队。
 
 ```bash
@@ -64,7 +64,7 @@ docker run -d --name vllm-hy41-pp8 --restart unless-stopped \
   --ulimit memlock=-1 \
   --ulimit stack=67108864 \
   -v /data/models:/models:ro \
-  -e CUDA_VISIBLE_DEVICES=0,1,2,4,5,6,7,3 \
+  -e CUDA_VISIBLE_DEVICES=0,2,1,3,4,7,5,6 \
   -e VLLM_PP_LAYER_PARTITION=6,6,6,6,5,5,5,3 \
   -e TORCH_DIST_USE_NCCL2=0 \
   -e VLLM_SM89_FP8_PREFILL_TRITON=0 \
@@ -103,7 +103,7 @@ docker run -d --name vllm-hy41-pp8 --restart unless-stopped \
 ### 方案二：`PP=2, DP=4, EP=4`（快慢交替 + `25,17` 层划分）
 
 - vLLM 在 `DP=4, PP=2` 下按 DP 外层、PP 内层编排，`EP=4` 通信组为偶数卡 `{0,2,4,6}`（PP0）与奇数卡 `{1,3,5,7}`（PP1）；
-- 通过快慢交替 `CUDA_VISIBLE_DEVICES=0,4,1,5,2,6,3,7` 将 4 张满速卡聚在 `PP0` 扛 25 层满速 EP，4 张 1x 慢卡聚在 `PP1` 只扛 17 层慢速 EP + 5 层 DFly，且 4 条 DP 通道速度完全对称；
+- 通过快慢交替 `CUDA_VISIBLE_DEVICES=0,1,2,3,5,4,6,7` 将 4 张满速卡 `{0,2,5,6}` 全聚在偶数位 `PP0` 扛 25 层满速 EP，4 张 1x 慢卡 `{1,3,4,7}` 全聚在奇数位 `PP1` 只扛 17 层慢速 EP + 5 层 DFly；且 `(0,1)/(2,3)/(5,4)/(6,7)` 每组 PP 配对就近同 NUMA、4 条 DP 通道速度完全对称；
 - `--max-num-seqs 16` 为单 DP 并发上限，4 DP 合计上限 64。
 
 ```bash
@@ -114,7 +114,7 @@ docker run -d --name vllm-hy41-pp2 --restart unless-stopped \
   --ulimit memlock=-1 \
   --ulimit stack=67108864 \
   -v /data/models:/models:ro \
-  -e CUDA_VISIBLE_DEVICES=0,4,1,5,2,6,3,7 \
+  -e CUDA_VISIBLE_DEVICES=0,1,2,3,5,4,6,7 \
   -e VLLM_PP_LAYER_PARTITION=25,17 \
   -e TORCH_DIST_USE_NCCL2=0 \
   -e VLLM_SM89_FP8_PREFILL_TRITON=0 \
