@@ -49,11 +49,12 @@ docker run -d --name lmcache-server --restart unless-stopped \
 
 > 切换拓扑测试时，保持 `lmcache-server` 运行，只需停掉一个 `vllm-hy41-*` 容器再起另一个即可。
 
-### 方案一：`PP=8, DP=1`（无 EP 集合通信，混合 1x 慢卡环境优先推荐）
+### 方案一：`PP=8, DP=1`（无 EP、无 DFly2.1，混合 1x 慢卡长文本 Prefill / 高并发压测推荐）
 
 - 零 EP All-to-All 通信，彻底避开 1x 慢卡上的高频集合同步瓶颈；
-- `VLLM_PP_LAYER_PARTITION=6,6,6,6,5,5,5,3`：给最后一级 `PP7` 少分目标层以平衡 5 层 DFly 草稿层与 `lm_head`；
-- 满速卡放在首尾重负载段 `PP0/PP1`（Embed/Vision/Engram）与 `PP6/PP7`（5 层 DFly + `lm_head`），同时将 `{0,1,2,3}` 与 `{4,5,6,7}` 各自聚在同一半区减少跨 NUMA 跳转（`CUDA_VISIBLE_DEVICES=0,2,1,3,4,7,5,6`）；
+- **重要限制**：HY4.1-Flash 的 DFly2.1 硬性要求 `dfly_target_kv_layers=[25, 29, 33, 37, 41]`（后 17 层）全部位于最后一个 PP stage，因此 `PP=8` 均衡切分（`6,6,6,6,5,5,5,3`）**不可开启 `--speculative-config` DFly**（保留 DFly 请用下方方案二 `PP=2 + 25,17`）；
+- `VLLM_PP_LAYER_PARTITION=6,6,6,6,5,5,5,3`：给最后一级 `PP7` 少分目标层以平衡 `lm_head`；
+- 满速卡放在首尾重负载段 `PP0/PP1`（Embed/Vision/Engram）与 `PP6/PP7`（`lm_head`），同时将 `{0,1,2,3}` 与 `{4,5,6,7}` 各自聚在同一半区减少跨 NUMA 跳转（`CUDA_VISIBLE_DEVICES=0,2,1,3,4,7,5,6`）；
 - `DP=1` 下 `--max-num-seqs 64` 以保证 32+ 并发不排队。
 
 ```bash
@@ -93,14 +94,13 @@ docker run -d --name vllm-hy41-pp8 --restart unless-stopped \
   --enable-prefix-caching \
   --limit-mm-per-prompt '{"image":1,"video":0}' \
   --kv-transfer-config '{"kv_connector":"LMCacheMPConnector","kv_role":"kv_both","kv_connector_extra_config":{"lmcache.mp.host":"tcp://127.0.0.1","lmcache.mp.port":5555,"lmcache.mp.mq_timeout":30}}' \
-  --speculative-config '{"num_speculative_tokens":7,"method":"dfly"}' \
   --enable-auto-tool-choice \
   --tool-call-parser hy_v4 \
   --reasoning-parser hy_v4 \
   --reasoning-effort-map '{"none":"no_think","minimal":"no_think","low":"high","medium":"high","high":"high","xhigh":"high"}'
 ```
 
-### 方案二：`PP=2, DP=4, EP=4`（快慢交替 + `25,17` 层划分）
+### 方案二：`PP=2, DP=4, EP=4`（含 DFly2.1 + 快慢交替 + `25,17` 层划分）
 
 - vLLM 在 `DP=4, PP=2` 下按 DP 外层、PP 内层编排，`EP=4` 通信组为偶数卡 `{0,2,4,6}`（PP0）与奇数卡 `{1,3,5,7}`（PP1）；
 - 通过快慢交替 `CUDA_VISIBLE_DEVICES=0,1,2,3,5,4,6,7` 将 4 张满速卡 `{0,2,5,6}` 全聚在偶数位 `PP0` 扛 25 层满速 EP，4 张 1x 慢卡 `{1,3,4,7}` 全聚在奇数位 `PP1` 只扛 17 层慢速 EP + 5 层 DFly；且 `(0,1)/(2,3)/(5,4)/(6,7)` 每组 PP 配对就近同 NUMA、4 条 DP 通道速度完全对称；
