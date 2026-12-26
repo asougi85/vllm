@@ -23,6 +23,7 @@ on:
       - feat/hy41-flash-sm89
     paths:
       - "docker/Dockerfile.hy41-sm89"
+      - "docker/patch_hy41_sm89_overlay.py"
       - ".github/workflows/build-hy41-sm89-docker.yml"
       - "vllm/models/hy_v4_flash/**"
       - "vllm/models/hy_v4/**"

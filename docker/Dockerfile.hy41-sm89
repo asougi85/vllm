@@ -16,27 +16,17 @@ FROM ${BASE_IMAGE}
 ARG LMCACHE_SPEC=lmcache>=0.6.0rc2
 ARG VLLM_BUILD_COMMIT=unknown
 
-# Overlay only the Python/Triton files modified or added on feat/hy41-flash-sm89,
-# keeping all precompiled CUDA .so extensions from the base image intact.
-COPY \
-    vllm/_custom_ops.py \
-    /tmp/hy41_overlay/vllm/_custom_ops.py
-COPY \
-    vllm/config/engram.py \
-    /tmp/hy41_overlay/vllm/config/engram.py
+# Overlay only self-contained HY4.1-Flash/SM89 files directly; shared core vLLM
+# files (linear/__init__.py, _custom_ops.py, config/engram.py, mla_attention.py,
+# renderers/base.py|params.py) are patched in place by patch_hy41_sm89_overlay.py
+# so base-image API differences (e.g. hy41-flash vs nightly) stay 100% compatible.
 COPY \
     vllm/distributed/parallel_state.py \
     /tmp/hy41_overlay/vllm/distributed/parallel_state.py
 COPY \
-    vllm/model_executor/kernels/linear/__init__.py \
-    /tmp/hy41_overlay/vllm/model_executor/kernels/linear/__init__.py
-COPY \
     vllm/model_executor/kernels/linear/fp8/humming.py \
     vllm/model_executor/kernels/linear/fp8/marlin.py \
     /tmp/hy41_overlay/vllm/model_executor/kernels/linear/fp8/
-COPY \
-    vllm/model_executor/layers/attention/mla_attention.py \
-    /tmp/hy41_overlay/vllm/model_executor/layers/attention/mla_attention.py
 COPY \
     vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors.py \
     /tmp/hy41_overlay/vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors.py
@@ -70,11 +60,11 @@ COPY \
     vllm/reasoning/hy_v4_reasoning_parser.py \
     /tmp/hy41_overlay/vllm/reasoning/hy_v4_reasoning_parser.py
 COPY \
-    vllm/renderers/base.py \
-    /tmp/hy41_overlay/vllm/renderers/base.py
-COPY \
     vllm/tool_parsers/hy_v4_tool_parser.py \
     /tmp/hy41_overlay/vllm/tool_parsers/hy_v4_tool_parser.py
+COPY \
+    docker/patch_hy41_sm89_overlay.py \
+    /tmp/patch_hy41_sm89_overlay.py
 
 # Keep benchmark & dummy checkpoint generator handy inside the image.
 COPY \
@@ -91,7 +81,8 @@ RUN set -eux; \
     VLLM_PKG_DIR=$(python3 -c "import pathlib, vllm; print(pathlib.Path(vllm.__file__).parent)"); \
     echo "Overlaying HY4.1-Flash SM89 files into ${VLLM_PKG_DIR}"; \
     cp -rv /tmp/hy41_overlay/vllm/. "${VLLM_PKG_DIR}/"; \
-    rm -rf /tmp/hy41_overlay; \
+    python3 /tmp/patch_hy41_sm89_overlay.py "${VLLM_PKG_DIR}"; \
+    rm -rf /tmp/hy41_overlay /tmp/patch_hy41_sm89_overlay.py; \
     if [ -n "${LMCACHE_SPEC}" ]; then \
         if command -v uv >/dev/null 2>&1; then \
             uv pip install --python "$(which python3)" --no-deps --upgrade --prerelease=allow --only-binary lmcache "${LMCACHE_SPEC}"; \
@@ -99,7 +90,7 @@ RUN set -eux; \
             python3 -m pip install --no-cache-dir --no-deps --upgrade --pre --only-binary lmcache "${LMCACHE_SPEC}"; \
         fi; \
     fi; \
-    python3 -c "import importlib.metadata as m, types, torch, torch.distributed.distributed_c10d as c10d, vllm, vllm.models.hy_v4_flash.nvidia.sm89, vllm.models.hy_v4_flash.nvidia.sm89_mqa_logits, vllm.distributed.parallel_state as ps, vllm.tool_parsers.hy_v4_tool_parser as tp; assert hasattr(ps, '_resolve_init_device_id'); assert tp._tools_to_plain([types.SimpleNamespace(type='function', name='f', parameters={})]) == [{'name': 'f', 'parameters': {}}]; print('vllm:', vllm.__version__, 'path:', vllm.__file__); print('torch:', torch.__version__, 'cuda:', torch.version.cuda, 'has__nccl2_device:', hasattr(c10d, '_nccl2_device')); print('pkgs:', {k: (m.version(k) if k in {d.metadata['Name'].lower() for d in m.distributions() if d.metadata['Name']} else 'missing') for k in ('lmcache', 'humming', 'humming-kernels')})"
+    python3 -c "import importlib.metadata as m, inspect, types, torch, torch.distributed.distributed_c10d as c10d, vllm, vllm._custom_ops, vllm.config.engram, vllm.renderers.base, vllm.renderers.params, vllm.models.hy_v4_flash.nvidia.sm89, vllm.models.hy_v4_flash.nvidia.sm89_mqa_logits, vllm.distributed.parallel_state as ps, vllm.tool_parsers.hy_v4_tool_parser as tp, vllm.model_executor.kernels.linear as lin; assert hasattr(ps, '_resolve_init_device_id'); assert tp._tools_to_plain([types.SimpleNamespace(type='function', name='f', parameters={})]) == [{'name': 'f', 'parameters': {}}]; ks = lin._POSSIBLE_FP8_BLOCK_KERNELS[lin.PlatformEnum.CUDA]; assert ks.index(lin.HummingFp8LinearKernel) < ks.index(lin.MarlinFp8LinearKernel); need_isc = 'is_supported_config' in inspect.getsource(lin.choose_scaled_mm_linear_kernel); assert all((hasattr(k, 'is_supported_config') if need_isc else hasattr(k, 'can_implement')) for k in ks); print('vllm:', vllm.__version__, 'path:', vllm.__file__); print('torch:', torch.__version__, 'cuda:', torch.version.cuda, 'has__nccl2_device:', hasattr(c10d, '_nccl2_device'), 'need_isc:', need_isc); print('pkgs:', {k: (m.version(k) if k in {d.metadata['Name'].lower() for d in m.distributions() if d.metadata['Name']} else 'missing') for k in ('lmcache', 'humming', 'humming-kernels')})"
 
 # Keep lazy NCCL path unless explicitly overridden; parallel_state.py also
 # auto-binds device_id if the base PyTorch uses _nccl2_device().
